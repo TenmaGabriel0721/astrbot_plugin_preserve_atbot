@@ -24,6 +24,10 @@ from .image_store import ImageStore, PublicResolver, read_source
 # 旧版本每轮附带的最近图片索引；已停止生成，仅用于清理旧对话历史
 INDEX_PREFIX = "[图片缓存索引]\n"
 MESSAGE_PREFIX = "[本条消息图片]\n"
+IMAGE_RULES = (
+    "[图片引用规则]随附序号对应所在消息的附图；未附或附图错位用 preserve_image_view 按 id 查看。"
+    "引用作者是原图作者，自己=true 表示你发的图。"
+)
 VIEW_MARKER = "[Image from tool 'preserve_image_view', path='"
 EVENT_KEY = "preserve_atbot.images"
 QQ_PLATFORMS = {"qq_official", "qq_official_webhook", "aiocqhttp"}
@@ -122,32 +126,41 @@ def message_note(images, native, attached, failed=0, quotes_bot=False):
         failed: Number of this message's images that could not be cached.
         quotes_bot: Whether the message quotes the bot's own message.
     """
+    aligned = bool(native and native == attached)
     if not images:
-        note = "本条图片未能缓存，无法用 preserve_image_view 查看"
-    elif native and native == attached:
-        note = "附图序号 N 即本条随附的第 N 张图（先本条消息、后引用），无需再用 preserve_image_view 查看"
+        status = "缓存失败"
+    elif aligned:
+        status = "随附"
     else:
-        # A failed or extra attachment shifts positions; never guess them.
-        images = [
-            {k: v for k, v in image.items() if k != "附图序号"} for image in images
-        ]
-        note = (
-            "随附图片无法与编号逐一对齐，要分清是谁的图时用 preserve_image_view 查看"
-            if attached
-            else "这些图片未随本条附带，需要时用 preserve_image_view 查看"
+        status = "附图错位" if attached else "未附"
+    entries = []
+    for image in images:
+        entry = {"id": image["id"]}
+        # Only an exact attachment match makes image ordinals reliable.
+        if aligned and image.get("附图序号"):
+            entry["随附序号"] = image["附图序号"]
+        sender_id = image.get("sender_id", "")
+        sender_name = image.get("sender_name", "")
+        author = (
+            f"{sender_name}({sender_id})"
+            if sender_id and sender_name and sender_name != sender_id
+            else sender_id or (f"{sender_name}(ID未知)" if sender_name else "未知")
         )
-    body = {
-        "说明": note
-        + "。origin 为“引用”的图属于被引用消息的作者（sender_id 为空表示未知），不是本条发送者发的；sender_is_bot 为 true 表示是你自己发的。",
-        "图片": images,
-    }
+        origin = image.get("origin", "")
+        entry["引用作者" if origin == "引用" else "作者"] = author
+        if origin not in {"当前消息", "引用", ""}:
+            entry["来源"] = origin
+        if image.get("sent_at"):
+            entry["时间"] = image["sent_at"]
+        if image.get("sender_is_bot"):
+            entry["自己"] = True
+        entries.append(entry)
+    body = {"状态": status, "图片": entries}
     if failed:
         body["缓存失败数"] = failed
     if quotes_bot:
-        body["引用说明"] = (
-            "用户引用的是你（机器人）自己之前发的消息，引用中的图片是你发的，不是用户发的。"
-        )
-    return MESSAGE_PREFIX + json.dumps(body, ensure_ascii=False)
+        body["引用对象"] = "自己"
+    return MESSAGE_PREFIX + json.dumps(body, ensure_ascii=False, separators=(",", ":"))
 
 
 class ImageCacheService:
@@ -420,6 +433,24 @@ class ImageCacheService:
                         bool(state.get("quotes_bot")),
                     )
                 )
+            )
+        # Keep shared instructions once per request, outside persisted message notes.
+        texts = []
+        for message in req.contexts or []:
+            content = message.get("content")
+            if isinstance(content, str):
+                texts.append(content)
+            elif isinstance(content, list):
+                texts.extend(field(part, "text", "") for part in content)
+        texts.extend(field(part, "text", "") for part in req.extra_user_content_parts)
+        if any(
+            isinstance(text, str) and MESSAGE_PREFIX in text for text in texts
+        ) and not any(
+            field(part, "text", "") == IMAGE_RULES
+            for part in req.extra_user_content_parts
+        ):
+            req.extra_user_content_parts.append(
+                TextPart(text=IMAGE_RULES).mark_as_temp()
             )
 
     async def list_images(

@@ -26,6 +26,7 @@ from data.plugins.astrbot_plugin_preserve_atbot.history_images import (
 )
 from data.plugins.astrbot_plugin_preserve_atbot.image_cache import (
     EVENT_KEY,
+    IMAGE_RULES,
     MESSAGE_PREFIX,
     VIEW_MARKER,
 )
@@ -137,7 +138,7 @@ async def test_real_events_passive_capture_and_view(service, tmp_path, platform)
         conversation=NS(cid="branch1"),
     )
     await service.prepare_request(incoming, req)
-    assert "无需再" in note(req)["说明"]
+    assert note(req)["状态"] == "随附"
     result = await service.view_images(incoming, [rows[0]["id"]])
     assert result.content[1].mimeType == "image/jpeg"
 
@@ -423,3 +424,40 @@ async def test_original_plugin_image_survives_result_decoration(service, tmp_pat
     finally:
         capture.close()
         store.close()
+
+
+@pytest.mark.parametrize("location", ["private_history", "group_window"])
+async def test_image_rules_are_temporary_and_once_without_new_images(service, location):
+    from astrbot.core.agent.message import (
+        Message,
+        TextPart,
+        dump_messages_with_checkpoints,
+    )
+    from astrbot.core.provider.entities import ProviderRequest
+    from data.plugins.astrbot_plugin_preserve_atbot.image_cache import message_note
+
+    historical_note = message_note(
+        [{"id": "img_old", "origin": "引用", "sender_id": "202", "sender_name": "Bob"}],
+        0,
+        0,
+    )
+    incoming = event(
+        mid="text-only", group="" if location == "private_history" else "42"
+    )
+    req = ProviderRequest(prompt="What is in that picture?")
+    if location == "private_history":
+        req.contexts = [
+            {"role": "user", "content": [{"type": "text", "text": historical_note}]}
+        ]
+    else:
+        req.extra_user_content_parts = [
+            TextPart(text="Recent group context:\n" + historical_note)
+        ]
+    await service.prepare_request(incoming, req)
+    await service.prepare_request(incoming, req)
+    rules = [part for part in req.extra_user_content_parts if part.text == IMAGE_RULES]
+    assert len(rules) == 1 and rules[0]._no_save is True
+    message = Message.model_validate(await req.assemble_context())
+    assert IMAGE_RULES in [part.text for part in message.content]
+    saved = dump_messages_with_checkpoints([message])
+    assert IMAGE_RULES not in [part["text"] for part in saved[0]["content"]]

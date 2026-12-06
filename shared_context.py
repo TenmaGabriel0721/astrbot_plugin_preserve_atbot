@@ -100,7 +100,8 @@ def apply_group_window(req: Any, window: list[dict]) -> None:
         if isinstance(part, TextPart):
             text = GROUP_BLOCK.sub("", part.text)
             if text:
-                parts.append(TextPart(text=text))
+                # Keep provider-only flags when trimming group context.
+                parts.append(part.model_copy(update={"text": text}))
         else:
             parts.append(part)
     groups = [entry["text"] for entry in window if entry["kind"] == "group"]

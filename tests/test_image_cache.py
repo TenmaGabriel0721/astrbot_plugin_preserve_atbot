@@ -250,8 +250,13 @@ async def test_download_failure_is_visible_without_leaking_signed_url(
     event = Event(raw={"content": "https://gchat.qpic.cn/a?secret=value"})
     request = NS(contexts=[], extra_user_content_parts=[], image_urls=[])
     await plugin.prepare_request(event, request)
-    (note,) = request.extra_user_content_parts
-    assert '"缓存失败数": 1' in note.text and "未能缓存" in note.text
+    note = next(
+        part
+        for part in request.extra_user_content_parts
+        if part.text.startswith(image_module.MESSAGE_PREFIX)
+    )
+    payload = json.loads(note.text.removeprefix(image_module.MESSAGE_PREFIX))
+    assert payload["缓存失败数"] == 1 and payload["状态"] == "缓存失败"
     assert "secret=value" not in caplog.text and "secret=value" not in note.text
 
 
@@ -370,7 +375,13 @@ async def test_native_images_are_not_viewed_again(
     event = Event([NS(type="Image", file=str(path))])
     request = NS(contexts=[], extra_user_content_parts=[], image_urls=[str(path)])
     await plugin.prepare_request(event, request)
-    assert "无需再用 preserve_image_view" in request.extra_user_content_parts[0].text
+    note = json.loads(
+        request.extra_user_content_parts[0].text.removeprefix(
+            image_module.MESSAGE_PREFIX
+        )
+    )
+    assert note["状态"] == "随附"
+    assert note["图片"][0]["随附序号"] == 1
     later = NS(contexts=[], extra_user_content_parts=[], image_urls=[])
     await plugin.prepare_request(Event(message_id="m2"), later)
     assert later.extra_user_content_parts == []
@@ -464,10 +475,10 @@ async def test_quoted_bot_images_are_attributed_to_the_bot(
     request = NS(contexts=[], extra_user_content_parts=[], image_urls=[str(path)])
     await plugin.prepare_request(event, request)
     note = request_parts(request, image_module)
-    assert "自己之前发的消息" in note["引用说明"]
+    assert note["引用对象"] == "自己"
     (image,) = note["图片"]
-    assert image["sender_is_bot"] is True and image["origin"] == "引用"
-    assert image["附图序号"] == 1
+    assert image["自己"] is True and image["引用作者"] == "云云(bot)"
+    assert image["随附序号"] == 1
     listed = json.loads(await plugin.list_images(event))["images"]
     assert listed[0]["sender_is_bot"] is True
     viewed = await plugin.view_images(event, [image["id"]])
@@ -504,10 +515,10 @@ async def test_qq_official_quoted_bot_images_keep_stored_attribution(
     request = NS(contexts=[], extra_user_content_parts=[], image_urls=[])
     await plugin.prepare_request(event, request)
     note = request_parts(request, image_module)
-    assert "自己之前发的消息" in note["引用说明"]
+    assert note["引用对象"] == "自己"
     (image,) = note["图片"]
-    assert image["sender_is_bot"] is True and "附图序号" not in image
-    assert "未随本条附带" in note["说明"]
+    assert image["自己"] is True and "随附序号" not in image
+    assert note["状态"] == "未附"
     # The flag is stored, so it survives a different self_id on later events.
     later = Event(self_id="1234", group_id="g1", message_id="m9")
     listed = json.loads(await plugin.list_images(later))["images"][0]
@@ -517,8 +528,8 @@ async def test_qq_official_quoted_bot_images_keep_stored_attribution(
     request = NS(contexts=[], extra_user_content_parts=[], image_urls=[])
     await plugin.prepare_request(other, request)
     note = request_parts(request, image_module)
-    assert "引用说明" not in note
-    assert "sender_is_bot" not in note["图片"][0]
+    assert "引用对象" not in note
+    assert "自己" not in note["图片"][0]
 
 
 async def test_quote_images_follow_request_order_and_quoted_author(
@@ -560,12 +571,8 @@ async def test_quote_images_follow_request_order_and_quoted_author(
     await plugin.prepare_request(event, request)
     note = request_parts(request, image_module)
     own, quoted = note["图片"]
-    assert (own["附图序号"], own["origin"], own["sender_id"]) == (1, "当前消息", "u1")
-    assert (quoted["附图序号"], quoted["origin"], quoted["sender_id"]) == (
-        2,
-        "引用",
-        "u2",
-    )
+    assert (own["随附序号"], own["作者"]) == (1, "张三(u1)")
+    assert (quoted["随附序号"], quoted["引用作者"]) == (2, "李四(u2)")
     listed = json.loads(await plugin.list_images(event, message_id="orig-q"))
     assert [row["id"] for row in listed["images"]] == [quoted["id"]]
 
@@ -573,8 +580,8 @@ async def test_quote_images_follow_request_order_and_quoted_author(
     misaligned = NS(contexts=[], extra_user_content_parts=[], image_urls=[paths["own"]])
     await plugin.prepare_request(event, misaligned)
     note = request_parts(misaligned, image_module)
-    assert "无法与编号逐一对齐" in note["说明"]
-    assert all("附图序号" not in image for image in note["图片"])
+    assert note["状态"] == "附图错位"
+    assert all("随附序号" not in image for image in note["图片"])
 
 
 async def test_recent_images_follow_arrival_not_download_speed(
@@ -618,3 +625,80 @@ async def test_recent_images_follow_arrival_not_download_speed(
     note = request_parts(request, image_module)
     assert [image["id"] for image in note["图片"]] == ids(second)
     assert not any(i in request.extra_user_content_parts[0].text for i in ids(first))
+
+
+def test_compact_note_keeps_unknown_quote_author_and_failure_status(image_module):
+    images = [
+        {
+            "id": "img_quoted",
+            "origin": "引用",
+            "sender_id": "",
+            "sender_name": "",
+            "附图序号": 2,
+        }
+    ]
+    note = json.loads(
+        image_module.message_note(images, 2, 1, failed=1).removeprefix(
+            image_module.MESSAGE_PREFIX
+        )
+    )
+    assert note == {
+        "状态": "附图错位",
+        "图片": [{"id": "img_quoted", "引用作者": "未知"}],
+        "缓存失败数": 1,
+    }
+    assert images[0]["附图序号"] == 2
+    failed = json.loads(
+        image_module.message_note([], 0, 0, failed=2, quotes_bot=True).removeprefix(
+            image_module.MESSAGE_PREFIX
+        )
+    )
+    assert failed == {
+        "状态": "缓存失败",
+        "图片": [],
+        "缓存失败数": 2,
+        "引用对象": "自己",
+    }
+
+
+def test_compact_note_omits_repeated_rules_without_losing_identity(image_module):
+    image = {
+        "id": "img_41fb3ddc0bf04cb5",
+        "origin": "当前消息",
+        "sender_id": "2936169201",
+        "sender_name": "饰乐",
+        "sent_at": "12-07 00:54",
+    }
+    text = image_module.message_note([image], 0, 0)
+    note = json.loads(text.removeprefix(image_module.MESSAGE_PREFIX))
+    assert note["图片"] == [
+        {"id": image["id"], "作者": "饰乐(2936169201)", "时间": "12-07 00:54"}
+    ]
+    assert note["状态"] == "未附"
+    assert image_module.IMAGE_RULES not in text
+    assert len(text) < 140
+
+
+async def test_image_rules_are_once_per_request_even_without_current_images(
+    plugin, image_module
+):
+    event = Event(message_id="m-new")
+    historical_note = image_module.message_note(
+        [{"id": "img_old", "origin": "引用", "sender_id": "u2", "sender_name": "李四"}],
+        0,
+        0,
+    )
+    contexts = [{"role": "user", "content": historical_note} for _ in range(3)]
+    request = NS(contexts=contexts, extra_user_content_parts=[], image_urls=[])
+    await plugin.prepare_request(event, request)
+    await plugin.prepare_request(event, request)
+    rules = [
+        part
+        for part in request.extra_user_content_parts
+        if part.text == image_module.IMAGE_RULES
+    ]
+    assert len(rules) == 1 and rules[0]._no_save is True
+    assert len(request.contexts) == 3
+    plain = NS(contexts=[], extra_user_content_parts=[], image_urls=[])
+    await plugin.prepare_request(Event(message_id="plain"), plain)
+    assert plain.extra_user_content_parts == []

@@ -10,12 +10,16 @@ import pytest
 from astrbot.api.message_components import Plain
 from astrbot.builtin_stars.astrbot.group_chat_context import GroupChatContext
 from astrbot.core.agent.message import (
+    AudioURLPart,
+    ImageURLPart,
+    Message,
     TextPart,
     bind_checkpoint_messages,
     dump_messages_with_checkpoints,
 )
 from astrbot.core.message.message_event_result import MessageChain
 from astrbot.core.platform.message_type import MessageType
+from astrbot.core.provider.entities import ProviderRequest
 from data.plugins.astrbot_plugin_preserve_atbot.main import PreserveAtBotPlugin
 from data.plugins.astrbot_plugin_preserve_atbot.send_capture import SendCapture
 from data.plugins.astrbot_plugin_preserve_atbot.sent_history import (
@@ -212,6 +216,81 @@ def test_replaces_old_blocks_preserving_user_text_images_and_tool_history():
         "quote kept",
         SHARED_HEADER + "new\nmultiline" + GROUP_FOOTER,
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "background",
+    [
+        "<RAG-Faiss-Memory>recalled memory</RAG-Faiss-Memory>",
+        "[Background state] Current mood and activity",
+        "[Social reminder] A pending cross-chat task",
+    ],
+)
+async def test_shared_window_keeps_background_provider_only(background):
+    temporary = TextPart(text=background).mark_as_temp()
+    ordinary = TextPart(text="quoted conversation")
+    req = ProviderRequest(
+        prompt="current question",
+        extra_user_content_parts=[ordinary, temporary],
+    )
+
+    apply_group_window(req, [{"kind": "group", "text": "recent group message"}])
+
+    assembled = await req.assemble_context()
+    message = Message.model_validate(assembled)
+    provider_texts = [part.text for part in message.content]
+    assert background in provider_texts
+    assert "quoted conversation" in provider_texts
+    assert SHARED_HEADER + "recent group message" + GROUP_FOOTER in provider_texts
+    persisted = dump_messages_with_checkpoints([message])
+    saved_texts = [part["text"] for part in persisted[0]["content"]]
+    assert background not in saved_texts
+    assert "current question" in saved_texts
+    assert "quoted conversation" in saved_texts
+    assert temporary._no_save is True
+    assert ordinary._no_save is False
+
+
+@pytest.mark.asyncio
+async def test_group_block_trim_preserves_temporary_metadata_and_original_part():
+    old_block = GROUP_HEADER + "stale group context" + GROUP_FOOTER
+    temporary = TextPart(text="current background\n" + old_block).mark_as_temp()
+    req = ProviderRequest(
+        prompt="current question",
+        extra_user_content_parts=[temporary],
+    )
+
+    apply_group_window(req, [])
+
+    trimmed = req.extra_user_content_parts[0]
+    assert trimmed.text == "current background\n"
+    assert trimmed._no_save is True
+    assert trimmed is not temporary
+    assert temporary.text == "current background\n" + old_block
+    assert temporary._no_save is True
+    message = Message.model_validate(await req.assemble_context())
+    persisted = dump_messages_with_checkpoints([message])
+    assert persisted[0]["content"] == [{"type": "text", "text": "current question"}]
+
+
+def test_group_window_preserves_multimodal_parts_and_ordinary_metadata():
+    image = ImageURLPart(image_url={"url": "https://example.com/image.png"})
+    audio = AudioURLPart(audio_url={"url": "https://example.com/audio.wav"})
+    ordinary = TextPart(text="keep this quoted message")
+    req = SimpleNamespace(
+        contexts=[],
+        extra_user_content_parts=[ordinary, image, audio],
+    )
+
+    apply_group_window(req, [])
+
+    assert req.extra_user_content_parts[0].text == ordinary.text
+    assert req.extra_user_content_parts[0]._no_save is False
+    assert req.extra_user_content_parts[1] is image
+    assert req.extra_user_content_parts[2] is audio
+    assert image.image_url.url == "https://example.com/image.png"
+    assert audio.audio_url.url == "https://example.com/audio.wav"
 
 
 @pytest.mark.asyncio

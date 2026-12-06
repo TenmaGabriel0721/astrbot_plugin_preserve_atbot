@@ -70,7 +70,7 @@ def _clean_name(value: Any) -> str:
     PLUGIN_NAME,
     "TenmaGabriel0721",
     "对话拾遗：按对话顺序保留插件发言，补全 @Bot 与引用上下文",
-    "1.4.0",
+    "1.4.1",
 )
 class PreserveAtBotPlugin(Star):
     """Restore missing conversation context from plugin sends, mentions, and replies."""

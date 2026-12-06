@@ -43,6 +43,11 @@ def image_module(monkeypatch):
     class TextPart:
         text: str
         type: str = "text"
+        _no_save: bool = False
+
+        def mark_as_temp(self):
+            self._no_save = True
+            return self
 
     source = os.environ.get("ASTRBOT_MESSAGE_SOURCE")
     if source:
