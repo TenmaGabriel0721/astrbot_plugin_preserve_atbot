@@ -5,17 +5,22 @@ import base64
 import hashlib
 import io
 import ipaddress
+import math
 import os
+import re
 import sqlite3
 import threading
 import time
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import unquote, urljoin, urlsplit
 
 import aiohttp
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+from .image_extraction import sanitize_caption
 
 FORMATS = {
     "PNG": (".png", "image/png"),
@@ -25,6 +30,18 @@ FORMATS = {
     "BMP": (".bmp", "image/bmp"),
 }
 MAX_PIXELS = 25_000_000
+MAX_GRID_IMAGES = 9
+GRID_THUMB_EDGE = 320
+GRID_PADDING = 8
+GRID_HEADER_HEIGHT = 20
+GRID_MIN_SLOT_WIDTH = 48
+GRID_BG_COLOR = (245, 245, 245)
+GRID_LABEL_COLOR = (220, 38, 38)
+SEARCH_SCAN_LIMIT = 500
+DUPLICATE_COLLAPSE_WINDOW = 60.0
+FOLLOWUP_CAPTION_WINDOW = 30.0
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
+_ALNUM_RE = re.compile(r"[a-z0-9]+")
 
 
 def public_address(address):
@@ -140,11 +157,101 @@ async def read_source(session, ref, *, local_allowed, max_bytes):
     return data
 
 
+def _format_sent_at(value):
+    """Render Unix seconds as local MM-DD HH:MM so models do not misread epochs."""
+    if isinstance(value, str):
+        return value
+    try:
+        ts = float(value)
+        if ts <= 0:
+            return ""
+        try:
+            return datetime.fromtimestamp(ts).strftime("%m-%d %H:%M")
+        except (OSError, OverflowError, ValueError):
+            return datetime.fromtimestamp(ts, tz=UTC).strftime("%m-%d %H:%M")
+    except (TypeError, ValueError):
+        return ""
+
+
+def _tokenize_query(query):
+    """Split CJK and alphanumeric queries into matching tokens with CJK bigrams."""
+    text = (query or "").strip().lower()
+    if not text:
+        return []
+    tokens = []
+    for part in _CJK_RE.findall(text):
+        tokens.append(part)
+        if len(part) > 2:
+            tokens.extend(part[i : i + 2] for i in range(len(part) - 1))
+    tokens.extend(_ALNUM_RE.findall(text))
+    if not tokens:
+        return [text]
+    return list(dict.fromkeys(tokens))
+
+
+def _escape_like(text):
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _collapse_consecutive(rows, *, limit=None, window_sec=DUPLICATE_COLLAPSE_WINDOW):
+    """Collapse consecutive same-sender duplicate bursts while preserving cursors."""
+    groups = []
+    for row in rows:
+        item = dict(row)
+        key = (
+            item.get("sender_id", ""),
+            item.get("digest", ""),
+            item.get("origin", ""),
+            item.get("caption", ""),
+        )
+        created = float(item.get("created") or 0.0)
+        if (
+            groups
+            and groups[-1]["key"] == key
+            and abs(groups[-1]["last_created"] - created) <= window_sec
+        ):
+            groups[-1]["count"] += 1
+            groups[-1]["cursor_id"] = item["id"]
+            groups[-1]["last_created"] = created
+            continue
+        if limit is not None and len(groups) >= limit:
+            break
+        groups.append(
+            {
+                "key": key,
+                "row": item,
+                "count": 1,
+                "cursor_id": item["id"],
+                "last_created": created,
+            }
+        )
+    result = []
+    for group in groups:
+        entry = public_row(group["row"])
+        if group["count"] > 1:
+            entry["repeat_count"] = group["count"]
+        result.append(entry)
+    next_before = groups[-1]["cursor_id"] if groups else None
+    return result, next_before
+
+
 def public_row(row):
-    """Expose bot attribution only when true, keeping ordinary rows compact."""
+    """Expose optional fields only when present, keeping ordinary rows compact."""
     result = dict(row)
-    if result.pop("is_bot"):
+    for internal in ("digest", "created", "position"):
+        result.pop(internal, None)
+    if result.pop("is_bot", 0):
         result["sender_is_bot"] = True
+    frames = result.pop("frames", 1)
+    if frames and frames > 1:
+        result["animated"] = True
+    caption = sanitize_caption(result.pop("caption", "") or "")
+    if caption:
+        result["caption"] = caption
+    if "sent_at" in result:
+        formatted = _format_sent_at(result["sent_at"])
+        if formatted:
+            result["sent_at"] = formatted
     return result
 
 
@@ -179,6 +286,7 @@ class ImageStore:
                 origin TEXT NOT NULL, sent_at REAL NOT NULL, created REAL NOT NULL,
                 digest TEXT NOT NULL, is_bot INTEGER NOT NULL DEFAULT 0,
                 position INTEGER NOT NULL DEFAULT 0,
+                caption TEXT NOT NULL DEFAULT '',
                 UNIQUE(scope, message_id, origin, digest)
             );
             CREATE INDEX IF NOT EXISTS by_scope ON sightings(scope, created DESC);
@@ -195,6 +303,11 @@ class ImageStore:
             with self.db:
                 self.db.execute(
                     "ALTER TABLE sightings ADD COLUMN position INTEGER NOT NULL DEFAULT 0"
+                )
+        if "caption" not in columns:
+            with self.db:
+                self.db.execute(
+                    "ALTER TABLE sightings ADD COLUMN caption TEXT NOT NULL DEFAULT ''"
                 )
         self.prune()
 
@@ -230,15 +343,17 @@ class ImageStore:
                     "INSERT OR IGNORE INTO assets VALUES (?, ?, ?, ?, ?)",
                     (digest, suffix, len(data), mime, frames),
                 )
+                caption = sanitize_caption(getattr(candidate, "caption", "") or "")
                 self.db.execute(
                     """INSERT INTO sightings (id, scope, message_id, sender_id, sender_name,
-                        origin, sent_at, created, digest, is_bot, position)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        origin, sent_at, created, digest, is_bot, position, caption)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(scope, message_id, origin, digest)
                     DO UPDATE SET sender_id=excluded.sender_id,
                         sender_name=excluded.sender_name, sent_at=excluded.sent_at,
                         created=excluded.created, is_bot=excluded.is_bot,
-                        position=excluded.position""",
+                        position=excluded.position,
+                        caption=CASE WHEN excluded.caption != '' THEN excluded.caption ELSE sightings.caption END""",
                     (
                         "img_" + uuid.uuid4().hex[:16],
                         scope,
@@ -251,6 +366,7 @@ class ImageStore:
                         digest,
                         int(candidate.is_bot),
                         position,
+                        caption,
                     ),
                 )
             row = self.db.execute(
@@ -299,32 +415,212 @@ class ImageStore:
                     if path.is_file() and path.name not in known:
                         path.unlink()
 
-    def recent(self, scope, *, limit=10, sender_id="", message_id="", before=""):
+    def attach_followup_caption(
+        self, scope, sender_id, caption, *, window_sec=FOLLOWUP_CAPTION_WINDOW
+    ):
+        """Attach an immediate follow-up text message to captionless images by the same sender."""
+        clean = sanitize_caption(caption)
+        if not clean or not sender_id or window_sec <= 0:
+            return 0
+        cutoff = time.time() - window_sec
+        with self.lock, self.db:
+            rows = self.db.execute(
+                """SELECT id, caption FROM sightings
+                WHERE scope=? AND sender_id=? AND origin='当前消息' AND is_bot=0 AND created>=?
+                ORDER BY created DESC, position DESC LIMIT 3""",
+                (scope, str(sender_id), cutoff),
+            ).fetchall()
+            updated = 0
+            for row in rows:
+                if not (row["caption"] or "").strip():
+                    self.db.execute(
+                        "UPDATE sightings SET caption=? WHERE id=?",
+                        (clean, row["id"]),
+                    )
+                    updated += 1
+                else:
+                    break
+            return updated
+
+    def list_page(
+        self,
+        scope,
+        *,
+        limit=10,
+        sender_id="",
+        message_id="",
+        before="",
+        sender="",
+        query="",
+        dedupe=True,
+    ):
+        """List or search authorized sightings with optional spam collapsing."""
+        bounded_limit = max(1, min(int(limit), 20))
         with self.lock:
-            clauses = ["scope=?", "created>=?"]
+            clauses = ["s.scope=?", "s.created>=?"]
             params = [scope, time.time() - self.retention]
-            for key, value in (("sender_id", sender_id), ("message_id", message_id)):
+            for key, value in (
+                ("s.sender_id", sender_id),
+                ("s.message_id", message_id),
+            ):
                 if value:
                     clauses.append(key + "=?")
                     params.append(value)
+            sender_text = (sender or "").strip().lower()
+            if sender_text:
+                pattern = f"%{_escape_like(sender_text)}%"
+                clauses.append(
+                    "(LOWER(s.sender_name) LIKE ? ESCAPE '\\' OR LOWER(s.sender_id) LIKE ? ESCAPE '\\')"
+                )
+                params.extend([pattern, pattern])
             if before:
                 cursor = self.db.execute(
                     "SELECT created, position FROM sightings WHERE scope=? AND id=?",
                     (scope, before),
                 ).fetchone()
                 if cursor is None:
-                    return []
+                    return [], None
                 # Newest message first; images within one message keep their order.
-                clauses.append("(created, -position, id) < (?, ?, ?)")
+                clauses.append("(s.created, -s.position, s.id) < (?, ?, ?)")
                 params.extend([cursor["created"], -cursor["position"], before])
-            params.append(max(1, min(int(limit), 20)))
-            rows = self.db.execute(
-                "SELECT id, message_id, sender_id, sender_name, origin, sent_at, is_bot FROM sightings WHERE "
+
+            tokens = _tokenize_query(query)
+            base_sql = (
+                "SELECT s.id, s.message_id, s.sender_id, s.sender_name, s.origin,"
+                " s.sent_at, s.created, s.position, s.digest, s.is_bot, s.caption, a.frames"
+                " FROM sightings s JOIN assets a ON a.digest = s.digest WHERE "
                 + " AND ".join(clauses)
-                + " ORDER BY created DESC, position, id DESC LIMIT ?",
-                params,
-            ).fetchall()
-            return [public_row(row) for row in rows]
+                + " ORDER BY s.created DESC, s.position, s.id DESC LIMIT ?"
+            )
+
+            if tokens:
+                rows = self.db.execute(
+                    base_sql, [*params, SEARCH_SCAN_LIMIT]
+                ).fetchall()
+                if dedupe:
+                    candidates, _ = _collapse_consecutive(rows)
+                else:
+                    candidates = [public_row(row) for row in rows]
+                scored = []
+                for idx, item in enumerate(candidates):
+                    haystack = f"{item.get('caption', '')} {item.get('sender_name', '')}".lower()
+                    hits = sum(1 for token in tokens if token in haystack)
+                    if hits:
+                        scored.append((hits, idx, item))
+                scored.sort(key=lambda entry: (-entry[0], entry[1]))
+                return [item for _, _, item in scored[:bounded_limit]], None
+
+            if not dedupe:
+                rows = self.db.execute(base_sql, [*params, bounded_limit]).fetchall()
+                items = [public_row(row) for row in rows]
+                return items, items[-1]["id"] if items else None
+
+            fetch_limit = min(SEARCH_SCAN_LIMIT, max(bounded_limit * 10, 100))
+            rows = self.db.execute(base_sql, [*params, fetch_limit]).fetchall()
+            return _collapse_consecutive(rows, limit=bounded_limit)
+
+    def recent(
+        self,
+        scope,
+        *,
+        limit=10,
+        sender_id="",
+        message_id="",
+        before="",
+        sender="",
+        query="",
+        dedupe=False,
+    ):
+        items, _ = self.list_page(
+            scope,
+            limit=limit,
+            sender_id=sender_id,
+            message_id=message_id,
+            before=before,
+            sender=sender,
+            query=query,
+            dedupe=dedupe,
+        )
+        return items
+
+    def preview_grid(self, scope, image_ids, *, thumb_edge=GRID_THUMB_EDGE):
+        """Build a bounded low-res labeled thumbnail grid for captionless selection."""
+        ordered_ids = list(dict.fromkeys(str(i) for i in image_ids if i))[
+            :MAX_GRID_IMAGES
+        ]
+        if not ordered_ids:
+            return None
+        cutoff = time.time() - self.retention
+        blobs = []
+        with self.lock:
+            for image_id in ordered_ids:
+                row = self.db.execute(
+                    """SELECT s.id, s.digest, a.suffix FROM sightings s
+                    JOIN assets a ON a.digest=s.digest
+                    WHERE s.scope=? AND s.id=? AND s.created>=?""",
+                    (scope, image_id, cutoff),
+                ).fetchone()
+                if row is None:
+                    continue
+                path = self.images / (row["digest"] + row["suffix"])
+                try:
+                    blobs.append((row["id"], path.read_bytes()))
+                except OSError:
+                    continue
+
+        edge = max(64, min(int(thumb_edge), 512))
+        thumbs = []
+        included_ids = []
+        for image_id, data in blobs:
+            try:
+                with Image.open(io.BytesIO(data)) as img:
+                    img.seek(0)
+                    # Shrink before RGBA/EXIF expansion so memory stays bounded.
+                    img.thumbnail((edge, edge), Image.Resampling.LANCZOS)
+                    rgba = ImageOps.exif_transpose(img).convert("RGBA")
+                    background = Image.new("RGB", rgba.size, "white")
+                    background.paste(rgba, mask=rgba.getchannel("A"))
+                included_ids.append(image_id)
+                thumbs.append((f"#{len(included_ids)}", background))
+            except (OSError, ValueError):
+                continue
+
+        if not thumbs:
+            return None
+
+        cols = max(1, min(3, math.ceil(math.sqrt(len(thumbs)))))
+        rows = math.ceil(len(thumbs) / cols)
+        cell_w = max(frame.width for _, frame in thumbs)
+        cell_h = max(frame.height for _, frame in thumbs)
+        slot_w = max(cell_w, GRID_MIN_SLOT_WIDTH)
+        slot_h = GRID_HEADER_HEIGHT + cell_h
+        sheet_w = cols * slot_w + (cols + 1) * GRID_PADDING
+        sheet_h = rows * slot_h + (rows + 1) * GRID_PADDING
+
+        sheet = Image.new("RGB", (sheet_w, sheet_h), GRID_BG_COLOR)
+        draw = ImageDraw.Draw(sheet)
+        try:
+            font = ImageFont.load_default(size=13)
+        except TypeError:
+            font = ImageFont.load_default()
+
+        for pos, (label, frame) in enumerate(thumbs):
+            row_idx, col_idx = divmod(pos, cols)
+            slot_x = GRID_PADDING + col_idx * (slot_w + GRID_PADDING)
+            slot_y = GRID_PADDING + row_idx * (slot_h + GRID_PADDING)
+            draw.rectangle(
+                [slot_x, slot_y, slot_x + slot_w - 1, slot_y + GRID_HEADER_HEIGHT - 1],
+                fill="white",
+            )
+            draw.text((slot_x + 4, slot_y + 2), label, fill=GRID_LABEL_COLOR, font=font)
+            paste_x = slot_x + (slot_w - frame.width) // 2
+            paste_y = slot_y + GRID_HEADER_HEIGHT + (cell_h - frame.height) // 2
+            sheet.paste(frame, (paste_x, paste_y))
+
+        output = io.BytesIO()
+        sheet.save(output, format="JPEG", quality=80)
+        encoded = base64.b64encode(output.getvalue()).decode("ascii")
+        return included_ids, encoded, cols, rows
 
     def by_message(self, scope, message_ids):
         """Map message IDs to the images each message carried itself, in order."""
@@ -378,6 +674,8 @@ class ImageStore:
                     "origin",
                     "sent_at",
                     "is_bot",
+                    "caption",
+                    "frames",
                 )
             }
         )

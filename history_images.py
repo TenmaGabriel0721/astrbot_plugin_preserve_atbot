@@ -16,7 +16,7 @@ from astrbot.core.platform.message_session import MessageSession
 from astrbot.core.platform.message_type import MessageType
 
 from .image_cache import EVENT_KEY, ImageCacheService, image_entry, message_note, qq_raw
-from .image_extraction import field
+from .image_extraction import field, sanitize_caption
 from .qq_send_observer import QQSendObserver
 
 SCOPE_KEY = "preserve_atbot.image_scope"
@@ -338,6 +338,19 @@ class HistoryImages(ImageCacheService):
         scope = await self.resolve_scope(envelope["umo"], envelope.get("cid"))
         mid = min(envelope["receipts"])
         candidates = envelope.get("image_candidates", [])
+        raw_content = envelope.get("content", "")
+        if isinstance(raw_content, str):
+            fallback_caption = sanitize_caption(raw_content)
+        elif isinstance(raw_content, list):
+            fallback_caption = sanitize_caption(
+                " ".join(
+                    str(part.get("text", ""))
+                    for part in raw_content
+                    if isinstance(part, dict) and part.get("type") == "text"
+                )
+            )
+        else:
+            fallback_caption = ""
         entries = []
         seen = time.time()
         for position, candidate in enumerate(candidates):
@@ -347,6 +360,7 @@ class HistoryImages(ImageCacheService):
                 is_bot=True,
                 sender_name=self.plugin.fallback_name,
                 timestamp=seen,
+                caption=candidate.caption or fallback_caption,
             )
             image_id = await self._store_candidate(scope, candidate, seen, position)
             if image_id:

@@ -702,3 +702,84 @@ async def test_image_rules_are_once_per_request_even_without_current_images(
     plain = NS(contexts=[], extra_user_content_parts=[], image_urls=[])
     await plugin.prepare_request(Event(message_id="plain"), plain)
     assert plain.extra_user_content_parts == []
+
+
+async def test_list_search_followup_caption_and_unmatched_query(
+    plugin, tmp_path, png_bytes
+):
+    img_path = tmp_path / "shot.png"
+    img_path.write_bytes(png_bytes)
+    await plugin.capture(Event([NS(type="Image", file=str(img_path))], message_id="m1"))
+    # Slash commands and replies must not overwrite or attach as follow-up captions.
+    await plugin.capture(Event([NS(type="Plain", text="/help")], message_id="m_cmd"))
+    await plugin.capture(
+        Event(
+            [NS(type="Reply", id="other"), NS(type="Plain", text="回复别人")],
+            message_id="m_reply",
+        )
+    )
+    await plugin.capture(
+        Event([NS(type="Plain", text="这是数据库连接报错")], message_id="m2")
+    )
+
+    matched = json.loads(
+        await plugin.list_images(Event(), query="连接报错", sender="张三")
+    )
+    assert len(matched["images"]) == 1
+    assert matched["images"][0]["caption"] == "这是数据库连接报错"
+    assert matched["next_before"] is None
+
+    missed = json.loads(await plugin.list_images(Event(), query="不存在的词"))
+    assert missed["images"] == []
+    assert "没有找到匹配" in missed["note"]
+
+
+async def test_list_preview_grid_and_agent_done_cleanup(plugin, image_module, tmp_path):
+    red = tmp_path / "red.png"
+    blue = tmp_path / "blue.png"
+    Image.new("RGB", (40, 30), "red").save(red)
+    Image.new("RGB", (40, 30), "blue").save(blue)
+    await plugin.capture(Event([NS(type="Image", file=str(red))], message_id="m1"))
+    await plugin.capture(Event([NS(type="Image", file=str(blue))], message_id="m2"))
+
+    result = await plugin.list_images(Event(), preview=True)
+    assert isinstance(result.content[1], ImageContent)
+    assert result.content[1].mimeType == "image/jpeg"
+    payload = json.loads(result.content[0].text)
+    assert payload["preview_grid"] == "2x1"
+    assert [row["slot"] for row in payload["images"]] == ["#1", "#2"]
+
+    # Text-only model gracefully falls back to JSON text list without image error.
+    plugin.context = Context(["text"])
+    text_only = json.loads(await plugin.list_images(Event(), preview=True))
+    assert "未启用图片输入" in text_only["preview_note"]
+
+    # on_agent_done strips list preview contact sheets while preserving other tools' images.
+    models = image_module.test_models
+
+    def image(label):
+        if hasattr(models, "ImageURLPart"):
+            return models.ImageURLPart(
+                image_url=models.ImageURLPart.ImageURL(url=label)
+            )
+        return NS(type="image_url", image_url=NS(url=label))
+
+    parts = [
+        models.TextPart(text=image_module.LIST_PREVIEW_MARKER + "grid.jpg']"),
+        image("GRID"),
+        models.TextPart(text="[Image from tool 'other', path='keep.png']"),
+        image("OTHER"),
+    ]
+    message = (
+        models.Message(role="user", content=parts)
+        if hasattr(models, "Message")
+        else NS(role="user", content=parts)
+    )
+    await plugin.drop_previews(Event(), NS(messages=[message]))
+    urls = [part.image_url.url for part in message.content if part.type == "image_url"]
+    assert urls == ["OTHER"]
+    assert any(
+        "缩略图目录已移出历史" in part.text
+        for part in message.content
+        if part.type == "text"
+    )

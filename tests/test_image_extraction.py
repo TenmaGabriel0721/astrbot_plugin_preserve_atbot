@@ -189,3 +189,50 @@ def test_qq_quote_follows_request_order_without_duplicates(tmp_path):
     ]
     quote_only = collect(chain[:2], {**raw, "attachments": []})
     assert [Path(i.ref).name for i in quote_only] == ["q.png", "text"]
+
+
+def test_caption_extraction_strips_urls_placeholders_and_isolates_reply(tmp_path):
+    own_img = tmp_path / "own.png"
+    own_img.write_bytes(b"x")
+    quoted_img = tmp_path / "quoted.png"
+    quoted_img.write_bytes(b"y")
+    forward_img = tmp_path / "fwd.png"
+    forward_img.write_bytes(b"z")
+    chain = [
+        NS(
+            type="Reply",
+            id="q1",
+            sender_id="u2",
+            sender_nickname="李四",
+            chain=[
+                NS(
+                    type="Plain",
+                    text="原图报错详情\nhttps://gchat.qpic.cn/q?sig=secret",
+                ),
+                NS(type="Image", file=str(quoted_img)),
+            ],
+        ),
+        NS(type="Plain", text="[图片] 外层说明 https://gchat.qpic.cn/a?sig=top"),
+        NS(type="Image", file=str(own_img)),
+        NS(
+            type="Nodes",
+            nodes=[
+                NS(
+                    id="f1",
+                    uin="u3",
+                    name="王五",
+                    content=[
+                        NS(type="Plain", text="转发里的菜单"),
+                        NS(type="Image", file=str(forward_img)),
+                    ],
+                )
+            ],
+        ),
+    ]
+    found = {item.origin: item for item in collect(chain)}
+    assert found["当前消息"].caption == "外层说明"
+    assert found["引用"].caption == "原图报错详情"
+    forward = next(item for origin, item in found.items() if origin.startswith("转发/"))
+    assert forward.caption == "转发里的菜单"
+    captions = [item.caption for item in found.values()]
+    assert all("secret" not in cap and "sig=top" not in cap for cap in captions)

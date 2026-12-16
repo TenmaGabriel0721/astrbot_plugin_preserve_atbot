@@ -360,6 +360,11 @@ async def test_acknowledged_plugin_image_is_cached_as_id_not_raw_attachment(
         await service.capture(incoming)
         listed = json.loads(await service.list_images(incoming))["images"][0]
         assert listed["sender_is_bot"] and listed["message_id"] == "successful-send"
+        assert listed["caption"] == "抽卡结果"
+        searched = json.loads(await service.list_images(incoming, query="抽卡"))[
+            "images"
+        ]
+        assert [row["id"] for row in searched] == [listed["id"]]
     finally:
         capture.close()
         store.close()

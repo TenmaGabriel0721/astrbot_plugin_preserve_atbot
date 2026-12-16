@@ -328,3 +328,191 @@ def test_author_aliases_are_scoped_expire_and_bind_only_unbound_messages(tmp_pat
         assert store.find_author("scope", ["4"]).is_bot
     finally:
         store.close()
+
+
+def _solid_png(color, size=(32, 24), mode="RGB"):
+    output = io.BytesIO()
+    Image.new(mode, size, color).save(output, format="PNG")
+    return output.getvalue()
+
+
+def test_existing_index_gains_caption_column(tmp_path, png_bytes):
+    import sqlite3
+
+    db = sqlite3.connect(tmp_path / "index.sqlite3")
+    db.execute("""CREATE TABLE sightings (
+        id TEXT PRIMARY KEY, scope TEXT NOT NULL, message_id TEXT NOT NULL,
+        sender_id TEXT NOT NULL, sender_name TEXT NOT NULL,
+        origin TEXT NOT NULL, sent_at REAL NOT NULL, created REAL NOT NULL,
+        digest TEXT NOT NULL, is_bot INTEGER NOT NULL DEFAULT 0,
+        position INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(scope, message_id, origin, digest))""")
+    db.close()
+    cache = ImageStore(tmp_path)
+    try:
+        image_id = cache.store(
+            "s", replace(CANDIDATE, caption="升级后的配文"), png_bytes
+        )
+        row = cache.recent("s")[0]
+        assert row["id"] == image_id and row["caption"] == "升级后的配文"
+    finally:
+        cache.close()
+
+
+def test_search_by_query_fuzzy_sender_animated_and_readable_time(cache, png_bytes):
+    gif_buf = io.BytesIO()
+    Image.new("RGB", (24, 24), "red").save(
+        gif_buf,
+        format="GIF",
+        save_all=True,
+        append_images=[Image.new("RGB", (24, 24), "blue")],
+    )
+    err_id = cache.store(
+        "s",
+        replace(
+            CANDIDATE,
+            message_id="m1",
+            sender_id="1001",
+            sender_name="张三_dev",
+            timestamp=1700000000,
+            caption="Redis 连接超时报错截图",
+        ),
+        png_bytes,
+    )
+    gif_id = cache.store(
+        "s",
+        replace(
+            CANDIDATE,
+            message_id="m2",
+            sender_id="1002",
+            sender_name="李四",
+            timestamp=1700000060,
+            caption="搞笑猫咪表情包",
+        ),
+        gif_buf.getvalue(),
+    )
+
+    by_query, cursor = cache.list_page("s", query="报错截图")
+    assert [row["id"] for row in by_query] == [err_id]
+    assert cursor is None
+    assert "animated" not in by_query[0]
+    assert ":" in by_query[0]["sent_at"] and "-" in by_query[0]["sent_at"]
+
+    by_alnum, _ = cache.list_page("s", query="redis")
+    assert [row["id"] for row in by_alnum] == [err_id]
+
+    by_nick, _ = cache.list_page("s", sender="张三_")
+    assert [row["id"] for row in by_nick] == [err_id]
+    # Escaped wildcard must not match arbitrary names.
+    assert cache.list_page("s", sender="张三%")[0] == []
+
+    by_gif, _ = cache.list_page("s", query="猫咪")
+    assert [row["id"] for row in by_gif] == [gif_id]
+    assert by_gif[0]["animated"] is True
+
+    assert cache.list_page("s", query="完全不存在的关键词")[0] == []
+
+
+def test_followup_caption_attaches_only_to_recent_captionless_own_images(
+    cache, png_bytes, monkeypatch
+):
+    now = 1_700_000_000.0
+    monkeypatch.setattr(
+        "data.plugins.astrbot_plugin_preserve_atbot.image_store.time.time",
+        lambda: now,
+    )
+    captioned = cache.store(
+        "s",
+        replace(CANDIDATE, message_id="m1", caption="已有说明"),
+        png_bytes,
+        seen=now,
+    )
+    bare1 = cache.store(
+        "s", replace(CANDIDATE, message_id="m2"), png_bytes, seen=now + 1
+    )
+    bare2 = cache.store(
+        "s", replace(CANDIDATE, message_id="m3"), png_bytes, seen=now + 2
+    )
+    quoted = cache.store(
+        "s",
+        replace(CANDIDATE, message_id="m4", origin="引用"),
+        png_bytes,
+        seen=now + 3,
+    )
+    other_user = cache.store(
+        "s",
+        replace(CANDIDATE, message_id="m5", sender_id="u2"),
+        png_bytes,
+        seen=now + 4,
+    )
+    monkeypatch.setattr(
+        "data.plugins.astrbot_plugin_preserve_atbot.image_store.time.time",
+        lambda: now + 10,
+    )
+    updated = cache.attach_followup_caption("s", "u1", "紧跟着补充的说明")
+    assert updated == 2
+    rows = {row["id"]: row for row in cache.recent("s", limit=10)}
+    assert rows[captioned]["caption"] == "已有说明"
+    assert rows[bare1]["caption"] == "紧跟着补充的说明"
+    assert rows[bare2]["caption"] == "紧跟着补充的说明"
+    assert "caption" not in rows[quoted]
+    assert "caption" not in rows[other_user]
+
+
+def test_consecutive_spam_collapse_and_pagination_cursor(cache, monkeypatch):
+    now = 1_700_000_000.0
+    monkeypatch.setattr(
+        "data.plugins.astrbot_plugin_preserve_atbot.image_store.time.time",
+        lambda: now,
+    )
+    sticker = _solid_png("red")
+    shot = _solid_png("blue")
+    older = _solid_png("green")
+
+    old_id = cache.store("s", replace(CANDIDATE, message_id="m0"), older, seen=now)
+    shot_id = cache.store("s", replace(CANDIDATE, message_id="m1"), shot, seen=now + 1)
+    for idx in range(3):
+        cache.store(
+            "s",
+            replace(CANDIDATE, message_id=f"spam_{idx}"),
+            sticker,
+            seen=now + 10 + idx,
+        )
+
+    page1, cursor1 = cache.list_page("s", limit=1, dedupe=True)
+    assert len(page1) == 1 and page1[0]["repeat_count"] == 3
+    page2, cursor2 = cache.list_page("s", limit=2, before=cursor1, dedupe=True)
+    assert [row["id"] for row in page2] == [shot_id, old_id]
+    assert all("repeat_count" not in row for row in page2)
+    assert cache.list_page("s", limit=2, before=cursor2, dedupe=True)[0] == []
+
+
+def test_preview_grid_enforces_scope_resizes_before_rgba_and_renders_jpeg(
+    cache, monkeypatch
+):
+    red_big = _solid_png("red", size=(1600, 1200))
+    transparent = _solid_png((0, 0, 255, 0), size=(64, 64), mode="RGBA")
+    first = cache.store("s1", replace(CANDIDATE, message_id="m1"), red_big)
+    second = cache.store("s1", replace(CANDIDATE, message_id="m2"), transparent)
+    other_scope = cache.store("s2", replace(CANDIDATE, message_id="m3"), red_big)
+
+    original = Image.Image.convert
+
+    def checked_convert(image, mode=None, *args, **kwargs):
+        if mode == "RGBA":
+            assert max(image.size) <= 320
+        return original(image, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Image.Image, "convert", checked_convert)
+    included, encoded, cols, rows = cache.preview_grid(
+        "s1", [first, other_scope, second]
+    )
+    assert included == [first, second]
+    assert (cols, rows) == (2, 1)
+    with Image.open(io.BytesIO(base64.b64decode(encoded))) as sheet:
+        assert sheet.format == "JPEG"
+        colors = [
+            rgb for _, rgb in sheet.getcolors(maxcolors=sheet.width * sheet.height)
+        ]
+        assert any(r > 200 and g < 60 and b < 60 for r, g, b in colors)
+        assert any(min(rgb) > 235 for rgb in colors)
