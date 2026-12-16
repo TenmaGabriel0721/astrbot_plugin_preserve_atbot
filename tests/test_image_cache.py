@@ -260,19 +260,51 @@ async def test_download_failure_is_visible_without_leaking_signed_url(
     assert "secret=value" not in caplog.text and "secret=value" not in note.text
 
 
-async def test_animated_preview_is_explicit(plugin, image_module):
+async def test_animated_preview_is_explicit(plugin, image_module, tmp_path):
     from data.plugins.astrbot_plugin_preserve_atbot.image_extraction import Candidate
 
     output = io.BytesIO()
     first = Image.new("RGB", (20, 20), "red")
     second = Image.new("RGB", (20, 20), "blue")
-    first.save(output, format="GIF", save_all=True, append_images=[second])
+    third = Image.new("RGB", (20, 20), "green")
+    first.save(output, format="GIF", save_all=True, append_images=[second, third])
     event = Event()
     image_id = plugin.cache.store(
         plugin.scope_of(event), Candidate("unused", "m1", "当前消息"), output.getvalue()
     )
+    listed = json.loads(await plugin.list_images(event))["images"]
+    assert listed[0]["animated"] is True
+
     result = await plugin.view_images(event, [image_id])
-    assert "首帧" in result.content[0].text
+    assert not result.isError
+    info = json.loads(result.content[0].text)
+    assert info["animated"] is True
+    assert info["total_frames"] == 3 and info["sampled_frames"] == 3
+    assert "网格预览" in info["preview"]
+
+    first_only = await plugin.view_images(event, [image_id], frame_count=1)
+    assert not first_only.isError
+    assert "首帧" in first_only.content[0].text
+
+    assert (await plugin.view_images(event, [image_id], frame_count=True)).isError
+    assert (await plugin.view_images(event, [image_id], frame_count="bad")).isError
+
+    disabled = make_service(
+        image_module,
+        tmp_path / "disabled_sheet",
+        {"animated_contact_sheet": False},
+    )
+    await disabled.initialize()
+    try:
+        disabled_id = disabled.cache.store(
+            disabled.scope_of(event),
+            Candidate("unused", "m1", "当前消息"),
+            output.getvalue(),
+        )
+        fallback = await disabled.view_images(event, [disabled_id])
+        assert not fallback.isError and "首帧" in fallback.content[0].text
+    finally:
+        await disabled.terminate()
 
 
 async def test_webhook_forward_is_cached(plugin, image_module, png_bytes, monkeypatch):

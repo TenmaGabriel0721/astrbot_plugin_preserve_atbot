@@ -5,6 +5,7 @@ import base64
 import hashlib
 import io
 import ipaddress
+import math
 import os
 import sqlite3
 import threading
@@ -15,7 +16,7 @@ from types import SimpleNamespace
 from urllib.parse import unquote, urljoin, urlsplit
 
 import aiohttp
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps, ImageSequence
 
 FORMATS = {
     "PNG": (".png", "image/png"),
@@ -25,6 +26,15 @@ FORMATS = {
     "BMP": (".bmp", "image/bmp"),
 }
 MAX_PIXELS = 25_000_000
+MAX_PREVIEW_EDGE = 2048
+MAX_ANIMATED_FRAMES = 16
+MAX_ANIMATED_SCAN_FRAMES = 300
+MAX_ANIMATED_SCAN_PIXELS = 120_000_000
+SHEET_PADDING = 6
+SHEET_HEADER_HEIGHT = 20
+SHEET_MIN_SLOT_WIDTH = 40
+SHEET_BG_COLOR = (245, 245, 245)
+SHEET_LABEL_COLOR = (220, 38, 38)
 
 
 def public_address(address):
@@ -141,11 +151,127 @@ async def read_source(session, ref, *, local_allowed, max_bytes):
 
 
 def public_row(row):
-    """Expose bot attribution only when true, keeping ordinary rows compact."""
+    """Expose optional flags only when true, keeping ordinary rows compact."""
     result = dict(row)
     if result.pop("is_bot"):
         result["sender_is_bot"] = True
+    frames = result.pop("frames", 1)
+    if frames and frames > 1:
+        result["animated"] = True
     return result
+
+
+def _pick_grid(count):
+    """Choose a compact cols x rows layout capped at 4 columns."""
+    if count <= 1:
+        return 1, 1
+    if count in (7, 8):
+        return 4, 2
+    cols = max(1, min(4, math.ceil(math.sqrt(count))))
+    rows = math.ceil(count / cols)
+    return cols, rows
+
+
+def _render_single_frame_jpeg(data):
+    """Render frame 0 as a bounded white-background JPEG."""
+    with Image.open(io.BytesIO(data)) as img:
+        img.seek(0)
+        # Shrink before creating RGBA/EXIF copies of a potentially 25 MP image.
+        img.thumbnail((MAX_PREVIEW_EDGE, MAX_PREVIEW_EDGE))
+        preview = ImageOps.exif_transpose(img).convert("RGBA")
+        background = Image.new("RGB", preview.size, "white")
+        background.paste(preview, mask=preview.getchannel("A"))
+        output = io.BytesIO()
+        background.save(output, format="JPEG", quality=90)
+        return output.getvalue()
+
+
+def _render_animated_contact_sheet_jpeg(data, frame_count, cell_max_edge):
+    """Sample frames evenly into a bounded labeled JPEG contact sheet.
+
+    Returns ``(jpeg_bytes, meta)`` for multi-frame animations, or ``None`` when
+    the caller should fall back to single-frame rendering.
+    """
+    requested = max(1, min(int(frame_count), MAX_ANIMATED_FRAMES))
+    if requested <= 1:
+        return None
+    with Image.open(io.BytesIO(data)) as img:
+        total_frames = int(getattr(img, "n_frames", 1) or 1)
+        if total_frames <= 1:
+            return None
+        pixels_per_frame = max(1, img.width * img.height)
+        pixel_frame_budget = MAX_ANIMATED_SCAN_PIXELS // pixels_per_frame
+        scan_limit = min(total_frames, MAX_ANIMATED_SCAN_FRAMES, pixel_frame_budget)
+        if scan_limit < 2:
+            return None
+        if scan_limit <= requested:
+            targets = set(range(scan_limit))
+        else:
+            step = (scan_limit - 1) / (requested - 1)
+            targets = {int(round(i * step)) for i in range(requested)}
+        cols, rows = _pick_grid(len(targets))
+        max_w = (MAX_PREVIEW_EDGE - (cols + 1) * SHEET_PADDING) // cols
+        max_h = (
+            MAX_PREVIEW_EDGE - (rows + 1) * SHEET_PADDING
+        ) // rows - SHEET_HEADER_HEIGHT
+        effective_edge = max(16, min(int(cell_max_edge), max_w, max_h))
+
+        sampled = []
+        max_target = max(targets)
+        for idx, frame in enumerate(ImageSequence.Iterator(img)):
+            if idx > max_target:
+                break
+            if idx not in targets:
+                continue
+            # Copy and shrink each selected frame before RGBA expansion.
+            work = frame.copy()
+            work.thumbnail((effective_edge, effective_edge), Image.Resampling.LANCZOS)
+            rgba = ImageOps.exif_transpose(work).convert("RGBA")
+            background = Image.new("RGB", rgba.size, "white")
+            background.paste(rgba, mask=rgba.getchannel("A"))
+            sampled.append((f"#{idx + 1}", background))
+
+    if len(sampled) <= 1:
+        return None
+
+    cols, rows = _pick_grid(len(sampled))
+    cell_w = max(frame.width for _, frame in sampled)
+    cell_h = max(frame.height for _, frame in sampled)
+    slot_w = max(cell_w, SHEET_MIN_SLOT_WIDTH)
+    slot_h = SHEET_HEADER_HEIGHT + cell_h
+    sheet_w = cols * slot_w + (cols + 1) * SHEET_PADDING
+    sheet_h = rows * slot_h + (rows + 1) * SHEET_PADDING
+
+    sheet = Image.new("RGB", (sheet_w, sheet_h), SHEET_BG_COLOR)
+    draw = ImageDraw.Draw(sheet)
+    try:
+        font = ImageFont.load_default(size=13)
+    except TypeError:
+        font = ImageFont.load_default()
+
+    for pos, (label, frame) in enumerate(sampled):
+        row_idx, col_idx = divmod(pos, cols)
+        slot_x = SHEET_PADDING + col_idx * (slot_w + SHEET_PADDING)
+        slot_y = SHEET_PADDING + row_idx * (slot_h + SHEET_PADDING)
+        draw.rectangle(
+            [slot_x, slot_y, slot_x + slot_w - 1, slot_y + SHEET_HEADER_HEIGHT - 1],
+            fill="white",
+        )
+        draw.text((slot_x + 4, slot_y + 2), label, fill=SHEET_LABEL_COLOR, font=font)
+        paste_x = slot_x + (slot_w - frame.width) // 2
+        paste_y = slot_y + SHEET_HEADER_HEIGHT + (cell_h - frame.height) // 2
+        sheet.paste(frame, (paste_x, paste_y))
+
+    output = io.BytesIO()
+    sheet.save(output, format="JPEG", quality=85)
+    meta = {
+        "total_frames": total_frames,
+        "scanned_frames": scan_limit,
+        "sampled_frames": len(sampled),
+        "cols": cols,
+        "rows": rows,
+    }
+    return output.getvalue(), meta
 
 
 class ImageStore:
@@ -156,7 +282,15 @@ class ImageStore:
     """
 
     def __init__(
-        self, root, *, retention_hours=72, max_bytes=512 * 1024**2, max_entries=10000
+        self,
+        root,
+        *,
+        retention_hours=72,
+        max_bytes=512 * 1024**2,
+        max_entries=10000,
+        animated_contact_sheet=True,
+        animated_frame_count=8,
+        animated_cell_max_edge=640,
     ):
         self.root = Path(root)
         self.images = self.root / "images"
@@ -164,6 +298,11 @@ class ImageStore:
         self.retention = retention_hours * 3600
         self.max_bytes = max_bytes
         self.max_entries = max_entries
+        self.animated_contact_sheet = bool(animated_contact_sheet)
+        self.animated_frame_count = max(
+            1, min(int(animated_frame_count), MAX_ANIMATED_FRAMES)
+        )
+        self.animated_cell_max_edge = max(128, min(int(animated_cell_max_edge), 1024))
         self.lock = threading.RLock()
         self.db = sqlite3.connect(self.root / "index.sqlite3", check_same_thread=False)
         self.db.row_factory = sqlite3.Row
@@ -301,9 +440,12 @@ class ImageStore:
 
     def recent(self, scope, *, limit=10, sender_id="", message_id="", before=""):
         with self.lock:
-            clauses = ["scope=?", "created>=?"]
+            clauses = ["s.scope=?", "s.created>=?"]
             params = [scope, time.time() - self.retention]
-            for key, value in (("sender_id", sender_id), ("message_id", message_id)):
+            for key, value in (
+                ("s.sender_id", sender_id),
+                ("s.message_id", message_id),
+            ):
                 if value:
                     clauses.append(key + "=?")
                     params.append(value)
@@ -315,13 +457,15 @@ class ImageStore:
                 if cursor is None:
                     return []
                 # Newest message first; images within one message keep their order.
-                clauses.append("(created, -position, id) < (?, ?, ?)")
+                clauses.append("(s.created, -s.position, s.id) < (?, ?, ?)")
                 params.extend([cursor["created"], -cursor["position"], before])
             params.append(max(1, min(int(limit), 20)))
             rows = self.db.execute(
-                "SELECT id, message_id, sender_id, sender_name, origin, sent_at, is_bot FROM sightings WHERE "
+                "SELECT s.id, s.message_id, s.sender_id, s.sender_name, s.origin,"
+                " s.sent_at, s.is_bot, a.frames"
+                " FROM sightings s JOIN assets a ON a.digest = s.digest WHERE "
                 + " AND ".join(clauses)
-                + " ORDER BY created DESC, position, id DESC LIMIT ?",
+                + " ORDER BY s.created DESC, s.position, s.id DESC LIMIT ?",
                 params,
             ).fetchall()
             return [public_row(row) for row in rows]
@@ -342,7 +486,7 @@ class ImageStore:
             result.setdefault(row["message_id"], []).append(row["id"])
         return result
 
-    def preview(self, scope, image_id):
+    def preview(self, scope, image_id, *, frame_count=None):
         """Load only a currently authorized sighting, returning a bounded preview."""
         with self.lock:
             row = self.db.execute(
@@ -358,15 +502,27 @@ class ImageStore:
                 data = (self.images / (row["digest"] + row["suffix"])).read_bytes()
             except FileNotFoundError:
                 raise LookupError("缓存文件已被清理，请重新发送图片。") from None
-        with Image.open(io.BytesIO(data)) as img:
-            img.seek(0)
-            # Shrink before creating RGBA/EXIF copies of a potentially 25 MP image.
-            img.thumbnail((2048, 2048))
-            preview = ImageOps.exif_transpose(img).convert("RGBA")
-            background = Image.new("RGB", preview.size, "white")
-            background.paste(preview, mask=preview.getchannel("A"))
-            output = io.BytesIO()
-            background.save(output, format="JPEG", quality=90)
+
+        sheet_result = None
+        if row["frames"] > 1 and self.animated_contact_sheet:
+            count = (
+                self.animated_frame_count
+                if frame_count is None
+                else max(1, min(int(frame_count), MAX_ANIMATED_FRAMES))
+            )
+            if count > 1:
+                try:
+                    sheet_result = _render_animated_contact_sheet_jpeg(
+                        data, count, self.animated_cell_max_edge
+                    )
+                except (OSError, ValueError):
+                    sheet_result = None
+
+        if sheet_result is not None:
+            rendered, meta = sheet_result
+        else:
+            rendered, meta = _render_single_frame_jpeg(data), None
+
         info = public_row(
             {
                 key: row[key]
@@ -378,15 +534,34 @@ class ImageStore:
                     "origin",
                     "sent_at",
                     "is_bot",
+                    "frames",
                 )
             }
         )
-        info["preview"] = (
-            "缩略预览，长边最多 2048px；动图仅首帧"
-            if row["frames"] > 1
-            else "预览，长边最多 2048px"
-        )
-        return info, base64.b64encode(output.getvalue()).decode("ascii")
+        if meta is not None:
+            info["total_frames"] = meta["total_frames"]
+            info["sampled_frames"] = meta["sampled_frames"]
+            info["grid"] = f"{meta['cols']}x{meta['rows']}"
+            if meta["scanned_frames"] < meta["total_frames"]:
+                info["scanned_frames"] = meta["scanned_frames"]
+                info["preview"] = (
+                    f"动图多帧网格预览（前 {meta['scanned_frames']}/{meta['total_frames']} 帧中"
+                    f"等间隔采样 {meta['sampled_frames']} 帧，{meta['cols']}×{meta['rows']} 网格，"
+                    "每格上方 #K 为原始帧号；长边最多 2048px）"
+                )
+            else:
+                info["preview"] = (
+                    f"动图多帧网格预览（共 {meta['total_frames']} 帧，等间隔采样 "
+                    f"{meta['sampled_frames']} 帧，{meta['cols']}×{meta['rows']} 网格，"
+                    "每格上方 #K 为原始帧号；长边最多 2048px）"
+                )
+        else:
+            info["preview"] = (
+                "缩略预览，长边最多 2048px；动图仅首帧"
+                if row["frames"] > 1
+                else "预览，长边最多 2048px"
+            )
+        return info, base64.b64encode(rendered).decode("ascii")
 
     def close(self):
         with self.lock:

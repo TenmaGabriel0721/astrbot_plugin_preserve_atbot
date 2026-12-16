@@ -171,7 +171,7 @@ data/plugin_data/astrbot_plugin_preserve_atbot/sent_history.db
 - 每条图片消息只保留紧凑的编号、作者、时间与随附状态；引用图片单独标注“引用作者”，机器人自己发的图标注“自己”。通用查看规则每个模型请求最多附加一次，且不写入会话历史。
 - 按 Bot、聊天和会话分支隔离；创建第一条会话前收录的图片绑定到该首次会话。切换到新分支后，不能通过工具读取旧分支图片。
 - QQ 官方引用用真实 `msg_idx / ref_msg_idx` 和成功发送回执的 `ref_idx` 识别作者；未知作者保持未知，不当成引用者。插件发送的图片取得成功回执后缓存并标记为机器人所发。
-- 工具 `preserve_image_list(limit, sender_id, message_id, before)` 查询编号和来源，`preserve_image_view(image_ids)` 每次看 1～3 张，长边最多 2048px。返回 JPEG，GIF/WebP 动图仅输出首帧，不给 Gemini 传 GIF 原图。配置明确未启用图片模态的模型会获得文字提示。
+- 工具 `preserve_image_list(limit, sender_id, message_id, before)` 查询编号和来源（动图会标注 `animated: true`），`preserve_image_view(image_ids, frame_count)` 每次看 1～3 张，长边最多 2048px，统一返回静态 JPEG（不直接传 GIF 原图）。GIF / 动态 WebP / APNG 动图默认等间隔抽帧（默认 8 帧，支持 `frame_count` 指定 1～16 帧）并拼成带原始帧号 `#K` 的静态网格预览；可通过 `image_cache.animated_contact_sheet`、`animated_frame_count`、`animated_cell_max_edge` 调整，关闭或 `frame_count=1` 时仅输出首帧。配置明确未启用图片模态的模型会获得文字提示。
 - 当前图片沿用框架原有附图；不会在每轮请求里自动塞入所有旧图。看图工具的视觉预览在回答结束后从历史移除，保留编号、工具文字和模型回答；中断遗留预览在下次请求修复。
 - 本次升级后记录的插件图片改为按需查看。旧版已保存的插件图片不再自动作为历史附件重复输入；旧图片若尚未进入缓存，需要重新发送。
 

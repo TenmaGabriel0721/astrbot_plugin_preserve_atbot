@@ -282,7 +282,7 @@ async def test_official_successful_bot_receipt_indexes_quoted_author(service, tm
     assert incoming.get_extra(EVENT_KEY)["quotes_bot"]
 
 
-async def test_gif_preview_is_jpeg_first_frame_and_history_removes_only_our_preview(
+async def test_gif_preview_is_jpeg_contact_sheet_and_history_removes_only_our_preview(
     service, tmp_path
 ):
     path = tmp_path / "animated.gif"
@@ -296,8 +296,21 @@ async def test_gif_preview_is_jpeg_first_frame_and_history_removes_only_our_prev
     await service.capture(incoming)
     identifier = incoming.get_extra(EVENT_KEY)["images"][0]["id"]
     result = await service.view_images(incoming, [identifier])
+    info = json.loads(result.content[0].text)
+    assert info["animated"] is True and info["sampled_frames"] == 2
     with PILImage.open(io.BytesIO(base64.b64decode(result.content[1].data))) as preview:
-        assert preview.format == "JPEG" and preview.getpixel((0, 0))[0] > 200
+        assert preview.format == "JPEG"
+        colors = [
+            rgb
+            for _, rgb in preview.getcolors(maxcolors=preview.width * preview.height)
+        ]
+        assert any(r > 200 and g < 60 and b < 60 for r, g, b in colors)
+        assert any(b > 200 and r < 60 and g < 60 for r, g, b in colors)
+    first_only = await service.view_images(incoming, [identifier], frame_count=1)
+    with PILImage.open(
+        io.BytesIO(base64.b64decode(first_only.content[1].data))
+    ) as single:
+        assert single.format == "JPEG" and single.getpixel((0, 0))[0] > 200
     parts = [
         {"type": "text", "text": VIEW_MARKER + "temp.jpg']"},
         {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,preview"}},
