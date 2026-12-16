@@ -516,3 +516,150 @@ def test_preview_grid_enforces_scope_resizes_before_rgba_and_renders_jpeg(
         ]
         assert any(r > 200 and g < 60 and b < 60 for r, g, b in colors)
         assert any(min(rgb) > 235 for rgb in colors)
+
+
+def _make_animated_bytes(colors, *, size=(64, 48), fmt="GIF", transparent=False):
+    frames = []
+    for color in colors:
+        if transparent:
+            frame = Image.new("RGBA", size, (0, 0, 0, 0))
+            cx0, cy0 = size[0] // 4, size[1] // 4
+            cx1, cy1 = size[0] - cx0, size[1] - cy0
+            for x in range(cx0, cx1):
+                for y in range(cy0, cy1):
+                    frame.putpixel((x, y), (*color, 255))
+        else:
+            frame = Image.new("RGB", size, color)
+        frames.append(frame)
+    output = io.BytesIO()
+    save_kwargs = {"format": fmt, "save_all": True, "append_images": frames[1:]}
+    if fmt == "GIF" and transparent:
+        save_kwargs["disposal"] = 2
+    frames[0].save(output, **save_kwargs)
+    return output.getvalue()
+
+
+def test_animated_contact_sheet_samples_gif_webp_and_apng(cache, png_bytes):
+    static_id = cache.store("scope", CANDIDATE, png_bytes)
+    gif_data = _make_animated_bytes([(255, 0, 0), (0, 255, 0), (0, 0, 255)])
+    gif_id = cache.store("scope", replace(CANDIDATE, message_id="m2"), gif_data)
+
+    rows = {row["id"]: row for row in cache.recent("scope")}
+    assert "animated" not in rows[static_id]
+    assert rows[gif_id]["animated"] is True
+
+    info, encoded = cache.preview("scope", gif_id)
+    assert info["animated"] is True
+    assert info["total_frames"] == 3
+    assert info["sampled_frames"] == 3
+    assert info["grid"] == "2x2"
+    assert "网格预览" in info["preview"]
+    with Image.open(io.BytesIO(base64.b64decode(encoded))) as sheet:
+        assert sheet.format == "JPEG"
+        assert max(sheet.size) <= 2048
+        colors = [
+            rgb for _, rgb in sheet.getcolors(maxcolors=sheet.width * sheet.height)
+        ]
+        assert any(r > 200 and g < 60 and b < 60 for r, g, b in colors)
+        assert any(g > 200 and r < 60 and b < 60 for r, g, b in colors)
+        assert any(b > 200 and r < 60 and g < 60 for r, g, b in colors)
+
+    webp_data = _make_animated_bytes(
+        [(255, 0, 0), (0, 0, 255), (255, 255, 0), (0, 255, 255)], fmt="WEBP"
+    )
+    webp_id = cache.store("scope", replace(CANDIDATE, message_id="m3"), webp_data)
+    webp_info, _ = cache.preview("scope", webp_id, frame_count=2)
+    assert webp_info["total_frames"] == 4
+    assert webp_info["sampled_frames"] == 2
+    assert webp_info["grid"] == "2x1"
+
+    apng_data = _make_animated_bytes([(255, 0, 0), (0, 255, 0), (0, 0, 255)], fmt="PNG")
+    apng_id = cache.store("scope", replace(CANDIDATE, message_id="m4"), apng_data)
+    apng_info, _ = cache.preview("scope", apng_id)
+    assert apng_info["animated"] is True
+    assert apng_info["total_frames"] == 3
+    assert apng_info["sampled_frames"] == 3
+
+
+def test_animated_frame_count_override_and_disabled_fallback(tmp_path):
+    gif_data = _make_animated_bytes(
+        [(255, 0, 0)] + [(0, i * 20, 255) for i in range(1, 12)], size=(40, 30)
+    )
+    enabled = ImageStore(tmp_path / "on", animated_frame_count=8)
+    try:
+        image_id = enabled.store("scope", CANDIDATE, gif_data)
+        default_info, _ = enabled.preview("scope", image_id)
+        assert default_info["sampled_frames"] == 8
+        assert default_info["grid"] == "4x2"
+
+        first_only_info, first_only_b64 = enabled.preview(
+            "scope", image_id, frame_count=1
+        )
+        assert "首帧" in first_only_info["preview"]
+        assert "grid" not in first_only_info
+        with Image.open(io.BytesIO(base64.b64decode(first_only_b64))) as first_frame:
+            assert first_frame.size == (40, 30)
+            assert first_frame.getpixel((20, 15))[0] > 200
+    finally:
+        enabled.close()
+
+    disabled = ImageStore(tmp_path / "off", animated_contact_sheet=False)
+    try:
+        image_id = disabled.store("scope", CANDIDATE, gif_data)
+        info, _ = disabled.preview("scope", image_id, frame_count=6)
+        assert "首帧" in info["preview"]
+        assert "grid" not in info
+    finally:
+        disabled.close()
+
+
+def test_animated_transparent_frames_flatten_to_white(cache):
+    gif_data = _make_animated_bytes(
+        [(220, 20, 20), (20, 20, 220)], size=(48, 48), transparent=True
+    )
+    image_id = cache.store("scope", CANDIDATE, gif_data)
+    _, encoded = cache.preview("scope", image_id)
+    with Image.open(io.BytesIO(base64.b64decode(encoded))) as sheet:
+        # Outer background and transparent borders stay bright, not black.
+        assert min(sheet.getpixel((10, 30))) > 200
+
+
+def test_animated_preview_resizes_frames_before_rgba_and_caps_sheet(
+    tmp_path, monkeypatch
+):
+    webp_data = _make_animated_bytes(
+        [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0)],
+        size=(1200, 900),
+        fmt="WEBP",
+    )
+    store = ImageStore(tmp_path, animated_frame_count=16, animated_cell_max_edge=640)
+    try:
+        image_id = store.store("scope", CANDIDATE, webp_data)
+        original = Image.Image.convert
+
+        def checked_convert(image, mode=None, *args, **kwargs):
+            if mode == "RGBA":
+                assert max(image.size) <= 640
+            return original(image, mode, *args, **kwargs)
+
+        monkeypatch.setattr(Image.Image, "convert", checked_convert)
+        _, encoded = store.preview("scope", image_id)
+        with Image.open(io.BytesIO(base64.b64decode(encoded))) as sheet:
+            assert max(sheet.size) <= 2048
+    finally:
+        store.close()
+
+
+def test_animated_scan_budget_bounds_excessive_frames(cache, monkeypatch):
+    from data.plugins.astrbot_plugin_preserve_atbot import image_store
+
+    gif_data = _make_animated_bytes(
+        [(i * 10 % 256, 0, 255 - i * 10 % 256) for i in range(12)]
+    )
+    image_id = cache.store("scope", CANDIDATE, gif_data)
+    monkeypatch.setattr(image_store, "MAX_ANIMATED_SCAN_FRAMES", 5)
+    info, _ = cache.preview("scope", image_id, frame_count=4)
+    assert info["total_frames"] == 12
+    assert info["scanned_frames"] == 5
+    assert info["sampled_frames"] == 4
+    assert "前 5/12 帧" in info["preview"]

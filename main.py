@@ -239,13 +239,19 @@ class PreserveAtBotPlugin(Star):
         )
 
     @filter.llm_tool(name="preserve_image_view")
-    async def preserve_image_view(self, event: AstrMessageEvent, image_ids: list[str]):
-        """按编号查看当前会话历史图片，每次最多 3 张。只在需要图像内容时调用；返回静态 JPEG 预览，动图仅首帧，不向 QQ 发送消息。
+    async def preserve_image_view(
+        self,
+        event: AstrMessageEvent,
+        image_ids: list[str],
+        frame_count: int | None = None,
+    ):
+        """按编号查看当前会话历史图片，每次最多 3 张。只在需要图像内容时调用；返回静态 JPEG 预览，动图默认等间隔抽帧拼成带原始帧号 #K 的网格图（关闭抽帧或 frame_count=1 时仅首帧），不向 QQ 发送消息。
 
         Args:
             image_ids(array[string]): 上下文图片说明或 preserve_image_list 给出的编号，1 到 3 个。
+            frame_count(number): 可选，仅对动图生效，指定抽帧数量（1 到 16；1 表示仅看首帧），不传则按配置默认。
         """
-        return await self.images.view_images(event, image_ids)
+        return await self.images.view_images(event, image_ids, frame_count=frame_count)
 
     @filter.on_agent_done()
     async def drop_history_image_previews(
