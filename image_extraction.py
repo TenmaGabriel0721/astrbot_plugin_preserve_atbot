@@ -4,13 +4,65 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 QQ_IMAGE_HOSTS = (
     "qpic.cn",
     "qlogo.cn",
     "multimedia.nt.qq.com",
     "multimedia.nt.qq.com.cn",
+)
+QQ_NT_HOSTS = ("multimedia.nt.qq.com", "multimedia.nt.qq.com.cn")
+QQ_NT_NON_IMAGE_APPIDS = frozenset({"1402", "1403", "1413", "1415"})
+QQ_NT_NON_IMAGE_ORGFMTS = frozenset(
+    {"t264", "t265", "h264", "h265", "mp4", "silk", "amr", "mp3", "wav", "ogg"}
+)
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp")
+NON_IMAGE_EXTENSIONS = frozenset(
+    {
+        ".mp4",
+        ".mov",
+        ".mkv",
+        ".webm",
+        ".avi",
+        ".flv",
+        ".m4v",
+        ".3gp",
+        ".ts",
+        ".mp3",
+        ".wav",
+        ".silk",
+        ".amr",
+        ".ogg",
+        ".oga",
+        ".opus",
+        ".m4a",
+        ".aac",
+        ".flac",
+        ".wma",
+        ".pdf",
+        ".zip",
+        ".rar",
+        ".7z",
+        ".tar",
+        ".gz",
+        ".doc",
+        ".docx",
+        ".xls",
+        ".xlsx",
+        ".ppt",
+        ".pptx",
+        ".txt",
+        ".csv",
+        ".json",
+        ".xml",
+        ".apk",
+        ".exe",
+        ".dmg",
+    }
+)
+GENERIC_ATTACHMENT_MIMES = frozenset(
+    {"", "application/octet-stream", "binary/octet-stream"}
 )
 URL_PATTERN = re.compile(r"https?://[^\s<>\"'\[\]]+", re.IGNORECASE)
 CQ_CODE_PATTERN = re.compile(r"\[CQ:[^\]]+\]", re.IGNORECASE)
@@ -70,10 +122,36 @@ def qq_image_url(value: str) -> str | None:
         if parsed.scheme in ("http", "https") and any(
             host == suffix or host.endswith("." + suffix) for suffix in QQ_IMAGE_HOSTS
         ):
+            if any(
+                host == suffix or host.endswith("." + suffix) for suffix in QQ_NT_HOSTS
+            ):
+                query = parse_qs(parsed.query)
+                if any(
+                    appid in QQ_NT_NON_IMAGE_APPIDS for appid in query.get("appid", ())
+                ) or any(
+                    fmt.lower() in QQ_NT_NON_IMAGE_ORGFMTS
+                    for fmt in query.get("orgfmt", ())
+                ):
+                    return None
             return value
     except ValueError:
         pass
     return None
+
+
+def _is_image_attachment(mime: str, filename: str, url: str) -> bool:
+    """Skip explicit non-image QQ CDN attachments (video, voice, files)."""
+    normalized_mime = mime.split(";", 1)[0].strip().lower()
+    if normalized_mime.startswith("image/") or normalized_mime == "image":
+        return True
+    if normalized_mime not in GENERIC_ATTACHMENT_MIMES:
+        return False
+    ext = Path(filename.strip()).suffix.lower() if filename else ""
+    if ext in IMAGE_EXTENSIONS:
+        return True
+    if ext in NON_IMAGE_EXTENSIONS:
+        return False
+    return bool(qq_image_url(url))
 
 
 def sanitize_caption(text: str) -> str:
@@ -338,11 +416,7 @@ def collect_images(
             filename = str(
                 field(attachment, "filename") or field(attachment, "name") or ""
             ).lower()
-            if isinstance(url, str) and (
-                mime.startswith("image/")
-                or filename.endswith((".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"))
-                or qq_image_url(url)
-            ):
+            if isinstance(url, str) and _is_image_attachment(mime, filename, url):
                 normalized = (
                     url
                     if url.startswith(("http://", "https://"))

@@ -236,3 +236,40 @@ def test_caption_extraction_strips_urls_placeholders_and_isolates_reply(tmp_path
     assert forward.caption == "转发里的菜单"
     captions = [item.caption for item in found.values()]
     assert all("secret" not in cap and "sig=top" not in cap for cap in captions)
+
+
+def test_non_image_qq_cdn_attachments_and_media_urls_are_skipped():
+    video_url = "https://multimedia.nt.qq.com.cn/download?appid=1415&format=origin&orgfmt=t265&spec=0&rkey=vid"
+    voice_url = "https://multimedia.nt.qq.com.cn/download?appid=1403&rkey=ptt"
+    image_url = "https://multimedia.nt.qq.com.cn/download?appid=1407&rkey=pic"
+    raw = {
+        "attachments": [
+            {
+                "content_type": "video/mp4",
+                "filename": "clip.mp4",
+                "url": video_url,
+            },
+            {
+                "content_type": "voice",
+                "filename": "voice.silk",
+                "url": "https://multimedia.nt.qq.com.cn/download?rkey=generic-voice",
+            },
+            {
+                "content_type": "application/octet-stream",
+                "filename": "note.pdf",
+                "url": "https://multimedia.nt.qq.com.cn/download?rkey=doc",
+            },
+            {
+                "url": voice_url,
+            },
+            {
+                "url": image_url,
+            },
+        ],
+        "content": f"{video_url} {voice_url}",
+    }
+    assert qq_image_url(video_url) is None
+    assert qq_image_url(voice_url) is None
+    assert qq_image_url(image_url) == image_url
+    found = collect(raw=raw)
+    assert [item.ref for item in found] == [image_url]
