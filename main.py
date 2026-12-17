@@ -212,27 +212,46 @@ class PreserveAtBotPlugin(Star):
         sender_id: str = "",
         message_id: str = "",
         before: str = "",
-    ) -> str:
-        """查询当前 Bot、聊天和会话分支的历史图片编号及发送人，不会查看图片内容。用户提到以前的图片而上下文没有编号时调用。
+        query: str = "",
+        sender: str = "",
+        preview: bool = False,
+    ):
+        """查询当前 Bot、聊天和会话分支的历史图片编号、配文及发送人。用户提到以前的图片而上下文没有编号时调用；默认只返回文字候选，不加载图片。若多张候选均无配文难以辨认，可传 preview=true 生成低清缩略图目录预览。
 
         Args:
             limit(number): 返回条数，1 到 20，默认 10。
-            sender_id(string): 可选，按图片原发送者 ID 筛选。
+            sender_id(string): 可选，按图片原发送者 ID 精确筛选。
             message_id(string): 可选，按原消息 ID 筛选。
             before(string): 可选，上一页末条图片编号，用于翻页。
+            query(string): 可选，关键词检索图片配文与发送者昵称。
+            sender(string): 可选，按发送者昵称或 ID 模糊筛选。
+            preview(boolean): 可选，是否将候选图拼为 1 张低清缩略图网格目录（最多 9 张），默认 false。
         """
         return await self.images.list_images(
-            event, limit, sender_id, message_id, before
+            event,
+            limit,
+            sender_id,
+            message_id,
+            before,
+            query=query,
+            sender=sender,
+            preview=preview,
         )
 
     @filter.llm_tool(name="preserve_image_view")
-    async def preserve_image_view(self, event: AstrMessageEvent, image_ids: list[str]):
-        """按编号查看当前会话历史图片，每次最多 3 张。只在需要图像内容时调用；返回静态 JPEG 预览，动图仅首帧，不向 QQ 发送消息。
+    async def preserve_image_view(
+        self,
+        event: AstrMessageEvent,
+        image_ids: list[str],
+        frame_count: int | None = None,
+    ):
+        """按编号查看当前会话历史图片，每次最多 3 张。只在需要图像内容时调用；返回静态 JPEG 预览，动图默认等间隔抽帧拼成带原始帧号 #K 的网格图（关闭抽帧或 frame_count=1 时仅首帧），不向 QQ 发送消息。
 
         Args:
             image_ids(array[string]): 上下文图片说明或 preserve_image_list 给出的编号，1 到 3 个。
+            frame_count(number): 可选，仅对动图生效，指定抽帧数量（1 到 16；1 表示仅看首帧），不传则按配置默认。
         """
-        return await self.images.view_images(event, image_ids)
+        return await self.images.view_images(event, image_ids, frame_count=frame_count)
 
     @filter.on_agent_done()
     async def drop_history_image_previews(

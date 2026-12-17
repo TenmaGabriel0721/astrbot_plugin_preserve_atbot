@@ -112,6 +112,24 @@
                 "type": "int",
                 "default": 20,
                 "hint": "范围 1～50 张；工具每次最多看 3 张。"
+            },
+            "animated_contact_sheet": {
+                "description": "动图多帧拼图预览",
+                "type": "bool",
+                "default": true,
+                "hint": "开启后将 GIF / 动态 WebP / APNG 等间隔抽帧并拼成带原始帧号 #K 的静态网格图；关闭则仅输出首帧。"
+            },
+            "animated_frame_count": {
+                "description": "动图默认抽帧数",
+                "type": "int",
+                "default": 8,
+                "hint": "范围 1～16；原始帧数不足则全取，设为 1 等同仅看首帧。模型调用工具时可通过 frame_count 临时覆盖。"
+            },
+            "animated_cell_max_edge": {
+                "description": "动图拼图单格最大边长",
+                "type": "int",
+                "default": 640,
+                "hint": "范围 128～1024 px；最终拼图总长边仍不超过 2048px。"
             }
         }
     }
